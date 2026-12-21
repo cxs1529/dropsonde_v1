@@ -33,7 +33,7 @@
  * GPS UART Pins: Routed via the ESP32-C3 GPIO Matrix.
  * Connects to the u-blox NEO-6M or similar NMEA 0183 compatible GPS module.
  */
-#define UART1_RXD_PIN   (GPIO_NUM_6)  ///< ESP32 RX <- Connects to GPS Module TX
+#define UART1_RXD_PIN   (GPIO_NUM_10)  ///< [was GPIO_NUM_6] ESP32 RX <- Connects to GPS Module TX
 #define UART1_TXD_PIN   (GPIO_NUM_7)  ///< ESP32 TX -> Connects to GPS Module RX
 #define UART1_BAUD      (9600)        ///< Standard default baud rate for legacy GPS modules
 
@@ -42,8 +42,8 @@
  * Configured for SPI mode on the ESP32-C3 using auto-allocated DMA.
  */
 #define PIN_NUM_CLK     (GPIO_NUM_0)  ///< SPI Clock (SCK)
-#define PIN_NUM_MISO    (GPIO_NUM_1)  ///< Master In Slave Out (DO)
-#define PIN_NUM_MOSI    (GPIO_NUM_3)  ///< Master Out Slave In (DI)
+#define PIN_NUM_MOSI    (GPIO_NUM_1)  ///< [was GPIO_NUM_3] Master In Slave Out (DO)
+#define PIN_NUM_MISO    (GPIO_NUM_3)  ///< [was GPIO_NUM_1] Master Out Slave In (DI)
 #define PIN_NUM_CS      (GPIO_NUM_4)  ///< Chip Select (SS)
 
 /**
@@ -51,7 +51,7 @@
  * Configured for the internal I2C Master peripheral running at 100kHz.
  */
 #define I2C_SDA_PIN     (GPIO_NUM_5)  ///< I2C Data Line (SDA) for BME280/BMP280
-#define I2C_SCL_PIN     (GPIO_NUM_10) ///< I2C Clock Line (SCL) for BME280/BMP280
+#define I2C_SCL_PIN     (GPIO_NUM_6) ///< [was GPIO_NUM_10] I2C Clock Line (SCL) for BME280/BMP280
 
 // =================--- NETWORK CONFIGURATION ---=================
 #define WIFI_AP_SSID    "DROPSONDE_WIFI"   ///< SSID broadcast by the ESP32 Access Point
