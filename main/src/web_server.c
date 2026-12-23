@@ -1,23 +1,14 @@
 /**
  * ==============================================================================
  * @file    web_server.c
- * @brief   Wi-Fi Access Point and HTTP REST API Handlers.
- * 
- * @details
- * This file hosts the FreeRTOS web server that allows smartphones/laptops to 
- * interface with the SD card securely. It registers URIs for live JSON polling,
- * file listing/downloading, and Map configuration uploads.
- * 
- * Features:
- * - Decouples HTTP responses from Socket Drop errors to prevent 500 crashes
- * - Parses and groups companion files (GPSDATA + BMEDATA) in the `/api/list` endpoint
- * - Redirects background OS internet checks (Captive Portal)
+ * @brief   Wi-Fi Access Point, HTTP REST API Handlers, and Sleep Mode Endpoint.
  * ==============================================================================
  */
 
 #include "web_server.h"
 #include "dns_server.h"
 #include "config.h"
+#include "sensor_task.h"
 #include "esp_log.h"
 #include "esp_wifi.h"
 #include "esp_http_server.h"
@@ -28,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <sys/unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
@@ -47,18 +39,106 @@ extern const uint8_t index_html_end[]   asm("_binary_index_html_end");
 extern const uint8_t favicon_ico_start[] asm("_binary_favicon_ico_start");
 extern const uint8_t favicon_ico_end[]   asm("_binary_favicon_ico_end");
 
+static esp_err_t send_503_sleeping(httpd_req_t *req) {
+    httpd_resp_set_status(req, "503 Service Unavailable");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_sendstr(req, "Entering sleep mode");
+    return ESP_FAIL;
+}
+
 static esp_err_t index_get_handler(httpd_req_t *req) {
     httpd_resp_set_type(req, "text/html");
-    httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=3600");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
     httpd_resp_set_hdr(req, "Connection", "close");
-    httpd_resp_send(req, (const char *)index_html_start, (index_html_end - index_html_start));
+    size_t idx_len = (size_t)(index_html_end - index_html_start);
+    if (idx_len > 0 && index_html_start[idx_len - 1] == '\0') idx_len--;
+    httpd_resp_send(req, (const char *)index_html_start, idx_len);
     return ESP_OK; 
 }
 
+
+static esp_err_t calibration_api_get_handler(httpd_req_t *req) {
+    if (system_going_to_sleep) { return send_503_sleeping(req); }
+    float raw_ema = 0.0f, raw_inst = 0.0f, volt = 0.0f, m = VIN_CAL_DEFAULT_M, b = VIN_CAL_DEFAULT_B;
+    if (sensor_data_mutex) {
+        xSemaphoreTake(sensor_data_mutex, portMAX_DELAY);
+        raw_ema  = current_sensor_data.raw_adc;
+        raw_inst = current_sensor_data.raw_adc_inst;
+        volt     = current_sensor_data.voltage;
+        m        = vin_cal_m;
+        b        = vin_cal_b;
+        xSemaphoreGive(sensor_data_mutex);
+    }
+
+    char json_resp[256];
+    snprintf(json_resp, sizeof(json_resp),
+             "{\"m\":%.6f,\"b\":%.6f,\"default_m\":%.6f,\"default_b\":%.6f,\"raw_adc\":%.2f,\"raw_adc_inst\":%.2f,\"volt\":%.2f}",
+             (double)m, (double)b, (double)VIN_CAL_DEFAULT_M, (double)VIN_CAL_DEFAULT_B,
+             (double)raw_ema, (double)raw_inst, (double)volt);
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    httpd_resp_send(req, json_resp, strlen(json_resp));
+    return ESP_OK;
+}
+
+static esp_err_t calibration_api_post_handler(httpd_req_t *req) {
+    if (system_going_to_sleep) { return send_503_sleeping(req); }
+    httpd_resp_set_hdr(req, "Connection", "close");
+
+    char query[160] = {0};
+    char m_str[32] = {0};
+    char b_str[32] = {0};
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        httpd_query_key_value(query, "m", m_str, sizeof(m_str));
+        httpd_query_key_value(query, "b", b_str, sizeof(b_str));
+    }
+
+    // Fallback: also accept form-encoded or simple m=...&b=... in POST body
+    if ((m_str[0] == '\0' || b_str[0] == '\0') && req->content_len > 0 && req->content_len < (int)sizeof(query)) {
+        int ret = httpd_req_recv(req, query, req->content_len);
+        if (ret > 0) {
+            query[ret] = '\0';
+            httpd_query_key_value(query, "m", m_str, sizeof(m_str));
+            httpd_query_key_value(query, "b", b_str, sizeof(b_str));
+        }
+    }
+
+    if (m_str[0] == '\0' || b_str[0] == '\0') {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing m or b parameter");
+        return ESP_FAIL;
+    }
+
+    char *end_m = NULL;
+    char *end_b = NULL;
+    float new_m = strtof(m_str, &end_m);
+    float new_b = strtof(b_str, &end_b);
+
+    if (end_m == m_str || end_b == b_str || !isfinite(new_m) || !isfinite(new_b) || new_m <= 0.0f || new_m > 1.0f || fabsf(new_b) > 50.0f) {
+        ESP_LOGW(TAG, "Rejected invalid calibration values: m='%s', b='%s'", m_str, b_str);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Calibration parameters out of valid physical range");
+        return ESP_FAIL;
+    }
+
+    if (save_vin_calibration_to_nvs(new_m, new_b) != ESP_OK) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to persist calibration to NVS");
+        return ESP_FAIL;
+    }
+
+    char json_resp[128];
+    snprintf(json_resp, sizeof(json_resp), "{\"status\":\"saved\",\"m\":%.6f,\"b\":%.6f}", (double)new_m, (double)new_b);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_send(req, json_resp, strlen(json_resp));
+    return ESP_OK;
+}
+
 static esp_err_t live_api_get_handler(httpd_req_t *req) {
-    char json_resp[512]; 
+    char json_resp[620]; 
     gps_msg_t local_data; 
     bool local_logging;
+    bool local_sleeping = system_going_to_sleep;
     char local_active_file[64];
 
     xSemaphoreTake(live_data_mutex, portMAX_DELAY);
@@ -67,29 +147,80 @@ static esp_err_t live_api_get_handler(httpd_req_t *req) {
     strncpy(local_active_file, live_active_file, sizeof(local_active_file));
     xSemaphoreGive(live_data_mutex);
 
-    float t = 0, h = 0, p = 0, v = 0;
+    float t = 0, h = 0, p = 0, v = 0, raw_v = 0;
     if (sensor_data_mutex) {
         xSemaphoreTake(sensor_data_mutex, portMAX_DELAY);
-        t = current_sensor_data.temperature;
-        h = current_sensor_data.humidity;
-        p = current_sensor_data.pressure;
-        v = current_sensor_data.voltage;
+        t     = current_sensor_data.temperature;
+        h     = current_sensor_data.humidity;
+        p     = current_sensor_data.pressure;
+        v     = current_sensor_data.voltage;
+        raw_v = current_sensor_data.raw_adc;
         xSemaphoreGive(sensor_data_mutex);
     }
 
     snprintf(json_resp, sizeof(json_resp), 
-        "{\"date\":\"%02d/%02d/%02d\",\"time\":\"%02d:%02d:%02d\",\"lat\":\"%.6f\",\"lon\":\"%.6f\",\"pdop\":\"%.1f\",\"fix\":\"%s\",\"logging\":%s,\"active_file\":\"%s\",\"temp\":\""FMT_F"\",\"rh\":\""FMT_F"\",\"press\":\""FMT_F"\",\"volt\":\""FMT_F"\"}", 
+        "{\"date\":\"%02d/%02d/%02d\",\"time\":\"%02d:%02d:%02d\",\"lat\":\"%.6f\",\"lon\":\"%.6f\",\"pdop\":\"%.1f\",\"fix\":\"%s\",\"logging\":%s,\"sleeping\":%s,\"active_file\":\"%s\",\"temp\":\"%.2f\",\"rh\":\"%.2f\",\"press\":\"%.2f\",\"volt\":\"%.2f\",\"raw_adc\":\"%.2f\"}", 
         local_data.month, local_data.day, local_data.year, local_data.hour, local_data.min, local_data.sec, 
-        local_data.lat, local_data.lon, local_data.pdop, local_data.fix_desc, local_logging ? "true" : "false", local_active_file,
-        VAL_F(t), VAL_F(h), VAL_F(p), VAL_F(v));
+        local_data.lat, local_data.lon, local_data.pdop, local_data.fix_desc,
+        local_logging ? "true" : "false",
+        local_sleeping ? "true" : "false",
+        local_active_file,
+        (double)t, (double)h, (double)p, (double)v, (double)raw_v);
 
     httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     httpd_resp_set_hdr(req, "Connection", "close"); 
     httpd_resp_send(req, json_resp, strlen(json_resp));
     return ESP_OK; 
 }
 
+/**
+ * @brief POST /api/sleep?keyword=sleep
+ * Validates the confirmation keyword ("sleep") and initiates Deep Sleep shutdown.
+ */
+static esp_err_t sleep_post_handler(httpd_req_t *req) {
+    char query[128] = {0};
+    char keyword[32] = {0};
+
+    httpd_resp_set_hdr(req, "Connection", "close");
+
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        httpd_query_key_value(query, "keyword", keyword, sizeof(keyword));
+    }
+    if (keyword[0] == '\0' && req->content_len > 0 && req->content_len < (int)sizeof(keyword)) {
+        int ret = httpd_req_recv(req, keyword, req->content_len);
+        if (ret > 0) keyword[ret] = '\0';
+    }
+
+    char cleaned[32] = {0};
+    int w = 0;
+    for (int i = 0; keyword[i] != '\0' && w < (int)sizeof(cleaned) - 1; i++) {
+        if (!isspace((unsigned char)keyword[i])) {
+            cleaned[w++] = (char)tolower((unsigned char)keyword[i]);
+        }
+    }
+    cleaned[w] = '\0';
+
+    if (strcmp(cleaned, "sleep") != 0) {
+        ESP_LOGW(TAG, "Rejected /api/sleep request: invalid keyword '%s'", cleaned);
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid keyword. Type 'sleep'.");
+        return ESP_FAIL;
+    }
+
+    ESP_LOGW(TAG, "Sleep keyword verified! Initiating safe Deep Sleep sequence...");
+    system_going_to_sleep = true;
+    web_sleep_requested = true;
+
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"status\":\"sleeping\"}");
+    return ESP_OK;
+}
+
 static esp_err_t list_get_handler(httpd_req_t *req) {
+    if (system_going_to_sleep) {
+        return send_503_sleeping(req);
+    }
+
     DIR *dir = opendir(DATA_DIR);
     if (!dir) { httpd_resp_send_500(req); return ESP_FAIL; }
     
@@ -180,6 +311,7 @@ static esp_err_t list_get_handler(httpd_req_t *req) {
 }
 
 static esp_err_t download_get_handler(httpd_req_t *req) {
+    if (system_going_to_sleep) { return send_503_sleeping(req); }
     char filepath[256]; 
     char filename[128];
     
@@ -218,6 +350,7 @@ static esp_err_t download_get_handler(httpd_req_t *req) {
 }
 
 static esp_err_t view_get_handler(httpd_req_t *req) {
+    if (system_going_to_sleep) { return send_503_sleeping(req); }
     char filepath[256]; char filename[128];
     if (httpd_req_get_url_query_str(req, filename, sizeof(filename)) != ESP_OK ||
         httpd_query_key_value(filename, "file", filename, sizeof(filename)) != ESP_OK) {
@@ -240,6 +373,7 @@ static esp_err_t view_get_handler(httpd_req_t *req) {
 }
 
 static esp_err_t manage_post_handler(httpd_req_t *req) {
+    if (system_going_to_sleep) { return send_503_sleeping(req); }
     char query[512]; 
     char action[32], file[64], path[128];
     
@@ -365,6 +499,7 @@ void init_wifi_base(void) {
 }
 
 static esp_err_t map_asset_get_handler(httpd_req_t *req) {
+    if (system_going_to_sleep) { return send_503_sleeping(req); }
     char filepath[256]; char filename[128];
     if (httpd_req_get_url_query_str(req, filename, sizeof(filename)) != ESP_OK ||
         httpd_query_key_value(filename, "file", filename, sizeof(filename)) != ESP_OK) {
@@ -379,14 +514,14 @@ static esp_err_t map_asset_get_handler(httpd_req_t *req) {
     else if (strstr(filename, ".js")) httpd_resp_set_type(req, "application/javascript");
     else if (strstr(filename, ".geojson") || strstr(filename, ".json") || strstr(filename, ".csv")) {
         httpd_resp_set_type(req, "text/plain");
-        // Force browser to re-fetch data files so map targets always update
         httpd_resp_set_hdr(req, "Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
     }
     else if (strstr(filename, ".html")) httpd_resp_set_type(req, "text/html");
     else httpd_resp_set_type(req, "text/plain");
 
-    // Only cache static HTML/JS/CSS, skip data files
-    if (strstr(filename, ".csv") == NULL && strstr(filename, ".json") == NULL && strstr(filename, ".geojson") == NULL) {
+    if (strstr(filename, ".html") != NULL) {
+        httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+    } else if (strstr(filename, ".csv") == NULL && strstr(filename, ".json") == NULL && strstr(filename, ".geojson") == NULL) {
         httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=172800");
     }
     
@@ -413,6 +548,7 @@ static esp_err_t favicon_get_handler(httpd_req_t *req) {
 }
 
 static esp_err_t storage_api_get_handler(httpd_req_t *req) {
+    if (system_going_to_sleep) { return send_503_sleeping(req); }
     FATFS *fs = NULL;
     DWORD fre_clust = 0;
 
@@ -450,6 +586,7 @@ static esp_err_t storage_api_get_handler(httpd_req_t *req) {
 }
 
 static esp_err_t upload_targets_post_handler(httpd_req_t *req) {
+    if (system_going_to_sleep) { return send_503_sleeping(req); }
     char filepath[128];
     snprintf(filepath, sizeof(filepath), "%s/.WEB/targets.csv", MOUNT_POINT);
     httpd_resp_set_hdr(req, "Connection", "close");
@@ -483,21 +620,23 @@ static esp_err_t upload_targets_post_handler(httpd_req_t *req) {
 }
 
 static void start_webserver(void) {
+    if (web_server_handle != NULL) return;
+
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.max_req_hdr_len = 2048;
     config.lru_purge_enable = true;
-    config.max_uri_handlers = 12; 
+    config.max_uri_handlers = 16; 
     config.stack_size = 8192;
     config.max_open_sockets = 7;
-    config.recv_wait_timeout = 2;   // Drop idle/stalled sockets in 2s instead of 5s
+    config.recv_wait_timeout = 2;
     config.send_wait_timeout = 2;
-    config.keep_alive_enable = false; // Explicitly disable HTTP Keep-Alive to free sockets immediately
+    config.keep_alive_enable = false;
 
     if (httpd_start(&web_server_handle, &config) == ESP_OK) {
-
         httpd_uri_t index_uri = { .uri = "/", .method = HTTP_GET, .handler = index_get_handler };
         httpd_uri_t live_uri  = { .uri = "/api/live", .method = HTTP_GET, .handler = live_api_get_handler };
+        httpd_uri_t sleep_uri = { .uri = "/api/sleep*", .method = HTTP_POST, .handler = sleep_post_handler };
         httpd_uri_t list_uri  = { .uri = "/api/list", .method = HTTP_GET, .handler = list_get_handler };
         httpd_uri_t dl_uri    = { .uri = "/download*", .method = HTTP_GET, .handler = download_get_handler };
         httpd_uri_t view_uri  = { .uri = "/view*", .method = HTTP_GET, .handler = view_get_handler };
@@ -506,9 +645,12 @@ static void start_webserver(void) {
         httpd_uri_t favicon_uri = { .uri = "/favicon.ico", .method = HTTP_GET, .handler = favicon_get_handler };
         httpd_uri_t storage_uri = { .uri = "/api/storage", .method = HTTP_GET, .handler = storage_api_get_handler };
         httpd_uri_t upload_targets_uri = { .uri = "/api/upload_targets", .method = HTTP_POST, .handler = upload_targets_post_handler };
+        httpd_uri_t cal_get_uri        = { .uri = "/api/calibration", .method = HTTP_GET, .handler = calibration_api_get_handler };
+        httpd_uri_t cal_post_uri       = { .uri = "/api/calibration*", .method = HTTP_POST, .handler = calibration_api_post_handler };
         
         httpd_register_uri_handler(web_server_handle, &index_uri);
         httpd_register_uri_handler(web_server_handle, &live_uri);
+        httpd_register_uri_handler(web_server_handle, &sleep_uri);
         httpd_register_uri_handler(web_server_handle, &list_uri);
         httpd_register_uri_handler(web_server_handle, &dl_uri);
         httpd_register_uri_handler(web_server_handle, &view_uri);
@@ -517,6 +659,8 @@ static void start_webserver(void) {
         httpd_register_uri_handler(web_server_handle, &favicon_uri);
         httpd_register_uri_handler(web_server_handle, &storage_uri);
         httpd_register_uri_handler(web_server_handle, &upload_targets_uri);
+        httpd_register_uri_handler(web_server_handle, &cal_get_uri);
+        httpd_register_uri_handler(web_server_handle, &cal_post_uri);
         
         httpd_uri_t catch_all_get = { .uri = "/*", .method = HTTP_GET, .handler = captive_portal_catch_all_handler };
         httpd_uri_t catch_all_post = { .uri = "/*", .method = HTTP_POST, .handler = captive_portal_catch_all_handler };
@@ -525,67 +669,24 @@ static void start_webserver(void) {
     }
 }
 
-void wifi_manager_task(void *arg) {
-    bool logical_wifi_state = false;
-    TickType_t pause_tick = 0, resume_tick = 0;
-    TickType_t last_reminder_tick = 0; 
-    bool last_physical_state = (gpio_get_level(WIFI_SWITCH_PIN) == 0);
+void start_network_services(void) {
+    esp_wifi_start();
+    start_webserver();
+    start_dns_server();
 
-    while (1) {
-        vTaskDelay(pdMS_TO_TICKS(200)); 
-        bool physical_switch_is_on = (gpio_get_level(WIFI_SWITCH_PIN) == 0);
-        TickType_t current_time = xTaskGetTickCount();
+    printf("\n======================================================================\n");
+    printf("  NOAA DASHBOARD ACTIVE\n");
+    printf("  1. Connect your device to Wi-Fi Network : %s\n", WIFI_AP_SSID);
+    printf("  2. Open any web browser and navigate to : http://aomldropsonde.com\n");
+    printf("======================================================================\n\n");
+}
 
-        if (physical_switch_is_on && !last_physical_state) {
-            printf("\n((( WI-FI SWITCH ACTIVE. Waiting 10 seconds to power up antenna... )))\n\n");
-        } else if (!physical_switch_is_on && last_physical_state) {
-            printf("\n((( WI-FI SWITCH PAUSED. Waiting 10 seconds to power down antenna... )))\n\n");
-        }
-        last_physical_state = physical_switch_is_on;
-
-        if (!physical_switch_is_on) {
-            resume_tick = 0;
-            if (logical_wifi_state) {
-                if (pause_tick == 0) pause_tick = current_time;
-                if ((current_time - pause_tick) >= pdMS_TO_TICKS(5000)) {
-                    logical_wifi_state = false;
-                    printf("((( Disabling Wi-Fi and Web Server to save battery. )))\n");
-                    if (web_server_handle) { 
-                        httpd_stop(web_server_handle); 
-                        web_server_handle = NULL; 
-                    }
-                    stop_dns_server();
-                    esp_wifi_stop(); 
-                }
-            }
-        } else {
-            pause_tick = 0;
-            if (!logical_wifi_state) {
-                if (resume_tick == 0) resume_tick = current_time;
-                if ((current_time - resume_tick) >= pdMS_TO_TICKS(10000)) {
-                    logical_wifi_state = true;
-                    last_reminder_tick = current_time; 
-                    
-                    esp_wifi_start();
-                    start_webserver();
-                    start_dns_server();
-                    
-                    printf("\n======================================================================\n");
-                    printf("  NOAA DASHBOARD ACTIVE\n");
-                    printf("  1. Connect your device to Wi-Fi Network : %s\n", WIFI_AP_SSID);
-                    printf("  2. Open any web browser and navigate to : http://aomldropsonde.com\n");
-                    printf("======================================================================\n\n");
-                }
-            } else {
-                if ((current_time - last_reminder_tick) >= pdMS_TO_TICKS(30000)) {
-                    printf("\n======================================================================\n");
-                    printf("  NOAA DASHBOARD ACTIVE - REMINDER\n");
-                    printf("  1. Connect your device to Wi-Fi Network : %s\n", WIFI_AP_SSID);
-                    printf("  2. Open any web browser and navigate to : http://aomldropsonde.com\n");
-                    printf("======================================================================\n\n");
-                    last_reminder_tick = current_time;
-                }
-            }
-        }
+void stop_network_services(void) {
+    if (web_server_handle != NULL) {
+        httpd_stop(web_server_handle);
+        web_server_handle = NULL;
     }
+    stop_dns_server();
+    esp_wifi_stop();
+    ESP_LOGI(TAG, "Wi-Fi AP, HTTP Server, and DNS Server stopped.");
 }

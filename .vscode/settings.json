@@ -33,5 +33,5 @@
     "--compile-commands-dir=c:\\Users\\Christian.Saiz\\Documents\\VSCode\\gps_logger_wifi_v1\\build"
   ],
   "idf.flashType": "UART",
-  "idf.port": "COM9"
+  "idf.port": "COM10"
 }

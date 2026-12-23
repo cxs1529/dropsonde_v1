@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>NOAA Dropsonde - Vin ADC Calibration</title>
+    <style>
+        :root {
+            --noaa-dark-blue: #002868;
+            --noaa-light-blue: #00A9E0;
+            --noaa-gray: #e1e8f0;
+            --noaa-red: #D13944;
+            --noaa-green: #28a745;
+            --noaa-yellow: #ffc107;
+        }
+        body { font-family: 'Segoe UI', Arial, sans-serif; margin: 20px; background: #f4f6f9; color: #333; }
+        .container { max-width: 860px; margin: 0 auto; }
+        h2 { color: var(--noaa-dark-blue); border-bottom: 3px solid var(--noaa-light-blue); padding-bottom: 10px; margin-top: 0; }
+        h3 { color: var(--noaa-dark-blue); margin-top: 0; margin-bottom: 10px; }
+
+        .card { background: #fff; border-top: 5px solid var(--noaa-dark-blue); padding: 22px; border-radius: 6px; box-shadow: 0 4px 10px rgba(0,0,0,0.08); margin-bottom: 22px; }
+        .instructions { background: var(--noaa-gray); padding: 14px 18px; border-left: 4px solid var(--noaa-light-blue); border-radius: 4px; font-size: 0.92em; line-height: 1.5; margin-bottom: 18px; }
+
+        .live-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }
+        .metric-box { background: #f8fafd; border: 1px solid #d7e0ea; border-left: 4px solid var(--noaa-light-blue); border-radius: 6px; padding: 14px; text-align: center; }
+        .metric-label { font-size: 0.78em; font-weight: bold; color: var(--noaa-dark-blue); text-transform: uppercase; letter-spacing: 0.8px; }
+        .metric-val { font-family: monospace; font-size: 1.55em; font-weight: bold; color: #111; margin-top: 6px; display: block; }
+        .stability-badge { display: inline-block; margin-top: 6px; padding: 3px 10px; border-radius: 12px; font-size: 0.75em; font-weight: bold; }
+        .st-stable { background: #d4edda; color: #155724; }
+        .st-settling { background: #fff3cd; color: #856404; }
+
+        table { width: 100%; border-collapse: collapse; margin-top: 10px; }
+        th, td { border: 1px solid #ddd; padding: 12px 10px; text-align: center; }
+        th { background: var(--noaa-dark-blue); color: #fff; }
+        td.captured-val { font-family: monospace; font-size: 1.15em; font-weight: bold; color: var(--noaa-dark-blue); }
+
+        .volt-input {
+            width: 96px;
+            padding: 7px 8px;
+            font-family: monospace;
+            font-size: 1.05em;
+            font-weight: bold;
+            text-align: center;
+            border: 2px solid #cbd5e1;
+            border-radius: 4px;
+            color: var(--noaa-dark-blue);
+        }
+        .volt-input:focus { outline: none; border-color: var(--noaa-light-blue); }
+
+        button { padding: 9px 16px; border: none; border-radius: 4px; font-weight: bold; cursor: pointer; transition: background 0.2s, opacity 0.2s; font-size: 0.95em; }
+        button:disabled { opacity: 0.45; cursor: not-allowed; }
+        .btn-capture { background: var(--noaa-light-blue); color: #fff; }
+        .btn-capture:hover:not(:disabled) { background: var(--noaa-dark-blue); }
+        .btn-save { background: var(--noaa-green); color: #fff; padding: 12px 24px; font-size: 1.05em; }
+        .btn-save:hover:not(:disabled) { background: #218838; }
+        .btn-reset { background: #6c757d; color: #fff; }
+        .btn-reset:hover:not(:disabled) { background: #545b62; }
+        .btn-clear { background: #e2e6ea; color: #333; }
+        .btn-clear:hover { background: #cfd5db; }
+
+        .fit-box { background: #f8fafd; border: 2px solid var(--noaa-light-blue); border-radius: 6px; padding: 18px; margin-top: 15px; text-align: center; }
+        .equation-display { font-family: monospace; font-size: 1.35em; font-weight: bold; color: var(--noaa-dark-blue); margin: 10px 0; }
+        .coef-row { display: flex; justify-content: center; gap: 30px; flex-wrap: wrap; margin: 12px 0; font-family: monospace; font-size: 1.08em; }
+        .status-msg { margin-top: 14px; font-weight: bold; font-size: 0.95em; min-height: 22px; }
+
+        .modal-overlay { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.6); z-index: 1000; align-items: center; justify-content: center; backdrop-filter: blur(2px); }
+        .modal-box { background: #fff; padding: 24px; border-radius: 8px; width: 90%; max-width: 440px; box-shadow: 0 10px 25px rgba(0,0,0,0.25); border-top: 6px solid var(--noaa-green); }
+        .modal-buttons { display: flex; justify-content: flex-end; gap: 12px; margin-top: 18px; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <h2>Vin Input Voltage Calibration</h2>
+
+    <div class="card">
+        <h3>1. Live ADC &amp; Active Calibration</h3>
+        <div class="instructions">
+            Connect the dropsonde to an adjustable DC bench power supply and measure the actual input voltage with a multimeter. Set 3 distinct voltages (e.g., ~6 V, ~8 V, ~10 V), type each exact <b>Measured Vin (V)</b> into the table below, wait for the live raw ADC reading to stabilize, and click <b>Log Raw ADC</b>.
+        </div>
+
+        <div class="live-grid">
+            <div class="metric-box">
+                <span class="metric-label">Live Raw ADC (EMA)</span>
+                <span class="metric-val" id="liveRawEma">--</span>
+                <span id="stabilityPill" class="stability-badge st-settling">Waiting for data...</span>
+            </div>
+            <div class="metric-box">
+                <span class="metric-label">50-Sample Avg (Inst)</span>
+                <span class="metric-val" id="liveRawInst">--</span>
+                <span style="font-size:0.75em; color:#666;">12-bit range (0 &ndash; 4095)</span>
+            </div>
+            <div class="metric-box">
+                <span class="metric-label">Current Calibrated Vin</span>
+                <span class="metric-val"><span id="liveCalVolt">--</span> V</span>
+                <span style="font-size:0.75em; color:#666;" id="activeEqText">m = --, b = --</span>
+            </div>
+        </div>
+    </div>
+
+    <div class="card">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+            <h3 style="margin:0;">2. Three-Point Calibration Capture</h3>
+            <button class="btn-clear" onclick="clearCapturedPoints()">Clear Captured Points</button>
+        </div>
+
+        <table>
+            <thead>
+                <tr>
+                    <th>Step</th>
+                    <th>Measured Input Voltage (V)</th>
+                    <th>Logged Raw ADC</th>
+                    <th>Action</th>
+                    <th>Predicted Vin (Fit)</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <td>Point 1</td>
+                    <td><input type="number" id="voltInput1" class="volt-input" value="6.00" step="0.01" min="0" max="50" oninput="recalculateLinearFit()"> V</td>
+                    <td class="captured-val" id="rawPt1">--</td>
+                    <td><button class="btn-capture" onclick="capturePoint(1)">Log Raw ADC</button></td>
+                    <td id="predPt1">--</td>
+                </tr>
+                <tr>
+                    <td>Point 2</td>
+                    <td><input type="number" id="voltInput2" class="volt-input" value="8.00" step="0.01" min="0" max="50" oninput="recalculateLinearFit()"> V</td>
+                    <td class="captured-val" id="rawPt2">--</td>
+                    <td><button class="btn-capture" onclick="capturePoint(2)">Log Raw ADC</button></td>
+                    <td id="predPt2">--</td>
+                </tr>
+                <tr>
+                    <td>Point 3</td>
+                    <td><input type="number" id="voltInput3" class="volt-input" value="10.00" step="0.01" min="0" max="50" oninput="recalculateLinearFit()"> V</td>
+                    <td class="captured-val" id="rawPt3">--</td>
+                    <td><button class="btn-capture" onclick="capturePoint(3)">Log Raw ADC</button></td>
+                    <td id="predPt3">--</td>
+                </tr>
+            </tbody>
+        </table>
+
+        <div class="fit-box">
+            <div class="metric-label">Calculated Linear Least-Squares Fit (Vin = m &middot; rawADC + b)</div>
+            <div class="equation-display" id="calcEquation">Enter measured voltages and log all 3 raw ADC points to compute fit</div>
+            <div class="coef-row">
+                <span>Slope (<b>m</b>): <b id="calcM">--</b></span>
+                <span>Intercept (<b>b</b>): <b id="calcB">--</b></span>
+                <span>Linearity (<b>R&sup2;</b>): <b id="calcR2">--</b></span>
+            </div>
+
+            <div style="margin-top: 16px; display: flex; justify-content: center; gap: 14px; flex-wrap: wrap;">
+                <button id="btnOpenConfirm" class="btn-save" onclick="openConfirmModal()" disabled>Confirm &amp; Save to Memory</button>
+                <button class="btn-reset" onclick="restoreDefaultCalibration()">Restore Defaults (m=0.0028, b=0.1522)</button>
+            </div>
+            <div id="saveStatus" class="status-msg"></div>
+        </div>
+    </div>
+</div>
+
+<!-- Confirmation Modal before committing to NVS -->
+<div id="confirmModal" class="modal-overlay">
+    <div class="modal-box">
+        <h3>Save Calibration to Non-Volatile Memory?</h3>
+        <p style="font-size: 0.94em; color: #444; line-height: 1.5;">
+            Please verify the calculated linear equation before overwriting NVS flash:
+        </p>
+        <div style="background: var(--noaa-gray); padding: 12px; border-radius: 5px; font-family: monospace; font-size: 1.05em; text-align: center; margin: 12px 0;">
+            <div><b>Vin = <span id="modalM">--</span> &middot; rawADC + (<span id="modalB">--</span>)</b></div>
+            <div style="font-size: 0.85em; color: #555; margin-top: 4px;">R&sup2; = <span id="modalR2">--</span></div>
+        </div>
+        <div class="modal-buttons">
+            <button class="btn-clear" onclick="closeConfirmModal()">Cancel</button>
+            <button class="btn-save" style="padding: 10px 18px; font-size: 0.95em;" onclick="commitCalibrationToNVS()">Confirm &amp; Save</button>
+        </div>
+    </div>
+</div>
+
+<script>
+    let latestRawEma = null;
+    let recentSamples = [];
+    let capturedRaw = { 1: null, 2: null, 3: null };
+    let computedFit = null;
+    let defaultM = 0.0028;
+    let defaultB = 0.1522;
+
+    function pollCalibrationState() {
+        fetch('/api/calibration')
+        .then(r => r.json())
+        .then(d => {
+            latestRawEma = Number(d.raw_adc);
+            const rawInst = Number(d.raw_adc_inst);
+            defaultM = Number(d.default_m) || 0.0028;
+            defaultB = Number(d.default_b) || 0.1522;
+
+            document.getElementById('liveRawEma').innerText  = latestRawEma.toFixed(2);
+            document.getElementById('liveRawInst').innerText = rawInst.toFixed(2);
+            document.getElementById('liveCalVolt').innerText = Number(d.volt).toFixed(2);
+            document.getElementById('activeEqText').innerText =
+                `Active in NVS: m = ${Number(d.m).toFixed(6)}, b = ${Number(d.b).toFixed(4)}`;
+
+            // Track last 5 readings (~2.5s window) to indicate signal stability
+            recentSamples.push(latestRawEma);
+            if (recentSamples.length > 5) recentSamples.shift();
+            const pill = document.getElementById('stabilityPill');
+            if (recentSamples.length >= 4) {
+                const minV = Math.min(...recentSamples);
+                const maxV = Math.max(...recentSamples);
+                const span = maxV - minV;
+                if (span <= 6.0) {
+                    pill.className = 'stability-badge st-stable';
+                    pill.innerText = `Stable (\u0394 ${span.toFixed(1)} counts)`;
+                } else {
+                    pill.className = 'stability-badge st-settling';
+                    pill.innerText = `Settling (\u0394 ${span.toFixed(1)} counts)`;
+                }
+            }
+        })
+        .catch(() => {})
+        .finally(() => {
+            setTimeout(pollCalibrationState, 500);
+        });
+    }
+
+    function capturePoint(stepIdx) {
+        if (latestRawEma === null || isNaN(latestRawEma)) {
+            alert("Waiting for live ADC telemetry from ESP32...");
+            return;
+        }
+        capturedRaw[stepIdx] = latestRawEma;
+        document.getElementById('rawPt' + stepIdx).innerText = latestRawEma.toFixed(2);
+        document.getElementById('saveStatus').innerText = '';
+        recalculateLinearFit();
+    }
+
+    function clearCapturedPoints() {
+        capturedRaw = { 1: null, 2: null, 3: null };
+        computedFit = null;
+        [1, 2, 3].forEach(idx => {
+            document.getElementById('rawPt' + idx).innerText = '--';
+            document.getElementById('predPt' + idx).innerText = '--';
+        });
+        document.getElementById('calcEquation').innerText = 'Enter measured voltages and log all 3 raw ADC points to compute fit';
+        document.getElementById('calcM').innerText = '--';
+        document.getElementById('calcB').innerText = '--';
+        document.getElementById('calcR2').innerText = '--';
+        document.getElementById('btnOpenConfirm').disabled = true;
+        document.getElementById('saveStatus').innerText = '';
+    }
+
+    function recalculateLinearFit() {
+        if (capturedRaw[1] === null || capturedRaw[2] === null || capturedRaw[3] === null) {
+            return;
+        }
+
+        const v1 = parseFloat(document.getElementById('voltInput1').value);
+        const v2 = parseFloat(document.getElementById('voltInput2').value);
+        const v3 = parseFloat(document.getElementById('voltInput3').value);
+        const statusEl = document.getElementById('saveStatus');
+
+        if (!isFinite(v1) || !isFinite(v2) || !isFinite(v3)) {
+            statusEl.style.color = 'var(--noaa-red)';
+            statusEl.innerText = 'Please enter a valid numeric voltage for all 3 points.';
+            document.getElementById('btnOpenConfirm').disabled = true;
+            computedFit = null;
+            return;
+        }
+
+        const xs = [capturedRaw[1], capturedRaw[2], capturedRaw[3]];
+        const ys = [v1, v2, v3];
+        const n = 3;
+
+        const sumX  = xs[0] + xs[1] + xs[2];
+        const sumY  = ys[0] + ys[1] + ys[2];
+        const sumXY = xs[0]*ys[0] + xs[1]*ys[1] + xs[2]*ys[2];
+        const sumX2 = xs[0]*xs[0] + xs[1]*xs[1] + xs[2]*xs[2];
+
+        const denom = (n * sumX2) - (sumX * sumX);
+
+        if (Math.abs(denom) < 1e-6) {
+            statusEl.style.color = 'var(--noaa-red)';
+            statusEl.innerText = 'Error: Raw ADC readings are identical across voltage steps. Check power supply / divider wiring.';
+            document.getElementById('btnOpenConfirm').disabled = true;
+            computedFit = null;
+            return;
+        }
+
+        const m = ((n * sumXY) - (sumX * sumY)) / denom;
+        const b = (sumY - (m * sumX)) / n;
+
+        const meanY = sumY / n;
+        let ssTot = 0, ssRes = 0;
+        for (let i = 0; i < n; i++) {
+            const pred = (m * xs[i]) + b;
+            ssTot += Math.pow(ys[i] - meanY, 2);
+            ssRes += Math.pow(ys[i] - pred, 2);
+        }
+        const r2 = (ssTot > 0) ? (1.0 - (ssRes / ssTot)) : 0;
+
+        // Show predicted voltages at each captured point
+        [1, 2, 3].forEach(idx => {
+            const pv = (m * capturedRaw[idx]) + b;
+            document.getElementById('predPt' + idx).innerText = pv.toFixed(2) + ' V';
+        });
+
+        const signChar = (b >= 0) ? '+' : '-';
+        document.getElementById('calcEquation').innerText =
+            `Vin = ${m.toFixed(6)} * rawADC ${signChar} ${Math.abs(b).toFixed(4)}`;
+        document.getElementById('calcM').innerText  = m.toFixed(6);
+        document.getElementById('calcB').innerText  = b.toFixed(4);
+        document.getElementById('calcR2').innerText = r2.toFixed(5);
+
+        if (m <= 0) {
+            statusEl.style.color = 'var(--noaa-red)';
+            statusEl.innerText = 'Warning: Calculated slope m is non-positive. Verify your measured voltages and raw ADC readings.';
+            document.getElementById('btnOpenConfirm').disabled = true;
+            computedFit = null;
+            return;
+        }
+
+        computedFit = { m, b, r2 };
+        document.getElementById('btnOpenConfirm').disabled = false;
+        statusEl.style.color = '#555';
+        statusEl.innerText = 'Linear fit ready. Click "Confirm & Save to Memory" to store in NVS.';
+    }
+
+    function openConfirmModal() {
+        if (!computedFit) return;
+        document.getElementById('modalM').innerText  = computedFit.m.toFixed(6);
+        document.getElementById('modalB').innerText  = computedFit.b.toFixed(4);
+        document.getElementById('modalR2').innerText = computedFit.r2.toFixed(5);
+        document.getElementById('confirmModal').style.display = 'flex';
+    }
+
+    function closeConfirmModal() {
+        document.getElementById('confirmModal').style.display = 'none';
+    }
+
+    function saveCoefficients(mVal, bVal, labelMsg) {
+        const statusEl = document.getElementById('saveStatus');
+        statusEl.style.color = '#555';
+        statusEl.innerText = 'Saving to ESP32 NVS memory...';
+
+        const url = `/api/calibration?m=${encodeURIComponent(mVal.toFixed(6))}&b=${encodeURIComponent(bVal.toFixed(6))}`;
+        fetch(url, { method: 'POST' })
+        .then(r => {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+        })
+        .then(res => {
+            statusEl.style.color = 'var(--noaa-green)';
+            statusEl.innerText = `${labelMsg} (m = ${Number(res.m).toFixed(6)}, b = ${Number(res.b).toFixed(4)})`;
+        })
+        .catch(err => {
+            statusEl.style.color = 'var(--noaa-red)';
+            statusEl.innerText = 'Failed to save calibration: ' + err.message;
+        });
+    }
+
+    function commitCalibrationToNVS() {
+        closeConfirmModal();
+        if (!computedFit) return;
+        saveCoefficients(computedFit.m, computedFit.b, 'Calibration saved to NVS flash!');
+    }
+
+    function restoreDefaultCalibration() {
+        if (!confirm(`Restore default linear equation (m = ${defaultM.toFixed(4)}, b = ${defaultB.toFixed(4)}) in NVS memory?`)) {
+            return;
+        }
+        saveCoefficients(defaultM, defaultB, 'Default calibration restored in NVS!');
+    }
+
+    window.onload = function() {
+        pollCalibrationState();
+    };
+</script>
+</body>
+</html>

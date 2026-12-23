@@ -9,5 +9,5 @@ idf_component_register(
     INCLUDE_DIRS "include"
     EMBED_TXTFILES "index.html"
     EMBED_FILES "favicon.ico"
-    REQUIRES esp_driver_uart esp_driver_gpio fatfs sdmmc esp_driver_spi esp_wifi esp_http_server nvs_flash esp_driver_i2c driver
+    REQUIRES esp_driver_uart esp_driver_gpio fatfs sdmmc esp_driver_spi esp_wifi esp_http_server nvs_flash esp_driver_i2c driver esp_adc esp_hw_support
 )

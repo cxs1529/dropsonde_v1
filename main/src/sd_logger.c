@@ -1,16 +1,7 @@
 /**
  * ==============================================================================
  * @file    sd_logger.c
- * @brief   SD Card FATFS storage manager, file rotation, and logging loop.
- * 
- * @details
- * This module operates as the CONSUMER task for the GPS Queue.
- * - Implements a 5-second software debounce for the physical logging switch.
- * - Handles automatic chronological filename generation (locking to GPS RTC).
- * - Implements synchronous double-buffering: Writes GPS data to `GPSDATA_*.dat` 
- *   and BME data to `BMEDATA_*.dat` simultaneously.
- * - Executes periodic `fsync()` operations every 30 seconds to flush the C-library 
- *   RAM buffers directly into the non-volatile flash memory to prevent data loss.
+ * @brief   SD Card FATFS storage manager, file rotation, and safe sleep shutdown.
  * ==============================================================================
  */
 
@@ -33,6 +24,7 @@
 
 static const char *TAG = "SD_LOG";
 static sdmmc_card_t *sd_card = NULL;
+static bool spi_bus_inited = false;
 static char active_log_filename[64] = "";
 char force_new_file_note[256] = "N/A";
 
@@ -42,7 +34,7 @@ typedef struct {
     char first_record[64];
     char last_record[64];
     
-    // Sensor Statistics Tracking
+    // Sensor & Vin (Raw ADC) Statistics Tracking
     float t_min, t_sum, t_max;
     float rh_min, rh_sum, rh_max;
     float p_min, p_sum, p_max;
@@ -58,10 +50,10 @@ static void reset_meta_stats(void) {
     strcpy(current_meta.first_record, "N/A"); 
     strcpy(current_meta.last_record, "N/A");
     
-    current_meta.t_min = 9999.0f; current_meta.t_max = -9999.0f; current_meta.t_sum = 0.0f;
-    current_meta.rh_min = 9999.0f; current_meta.rh_max = -9999.0f; current_meta.rh_sum = 0.0f;
-    current_meta.p_min = 9999.0f; current_meta.p_max = -9999.0f; current_meta.p_sum = 0.0f;
-    current_meta.v_min = 9999.0f; current_meta.v_max = -9999.0f; current_meta.v_sum = 0.0f;
+    current_meta.t_min = 99999.0f; current_meta.t_max = -99999.0f; current_meta.t_sum = 0.0f;
+    current_meta.rh_min = 99999.0f; current_meta.rh_max = -99999.0f; current_meta.rh_sum = 0.0f;
+    current_meta.p_min = 99999.0f; current_meta.p_max = -99999.0f; current_meta.p_sum = 0.0f;
+    current_meta.v_min = 99999.0f; current_meta.v_max = -99999.0f; current_meta.v_sum = 0.0f;
     current_meta.sensor_count = 0;
 }
 
@@ -113,7 +105,7 @@ static void extract_metadata_record(gps_msg_t *msg, char* dest) {
 }
 
 static void save_metadata(void) {
-    if (strlen(active_log_filename) == 0) return;
+    if (strlen(active_log_filename) == 0 || sd_card == NULL) return;
     char meta_path[128];
     int base_len = strlen(active_log_filename) - 4;
     snprintf(meta_path, sizeof(meta_path), "%s/%.*s_meta.txt", META_DIR, base_len, active_log_filename);
@@ -124,37 +116,8 @@ static void save_metadata(void) {
         fprintf(fm, "%.2f,%.2f,%.2f\n", current_meta.rh_min, current_meta.rh_sum, current_meta.rh_max);
         fprintf(fm, "%.2f,%.2f,%.2f\n", current_meta.p_min, current_meta.p_sum, current_meta.p_max);
         fprintf(fm, "%.2f,%.2f,%.2f\n", current_meta.v_min, current_meta.v_sum, current_meta.v_max);
-        fclose(fm);
-    }
-}
-
-static void load_metadata(void) {
-    reset_meta_stats();
-    
-    if (strlen(active_log_filename) == 0) return;
-    char meta_path[128];
-    int base_len = strlen(active_log_filename) - 4;
-    snprintf(meta_path, sizeof(meta_path), "%s/%.*s_meta.txt", META_DIR, base_len, active_log_filename);
-    FILE *fm = fopen(meta_path, "r");
-    if (fm) {
-        char buf[64];
-        if (fgets(buf, sizeof(buf), fm)) current_meta.lines = atol(buf);
-        if (fgets(buf, sizeof(buf), fm)) { 
-            buf[strcspn(buf, "\r\n")] = '\0'; 
-            strncpy(current_meta.first_record, buf, 63); 
-            if (strstr(current_meta.first_record, "Lat: 0.00000") == NULL && strlen(current_meta.first_record) > 10) {
-                current_meta.first_valid_found = true; 
-            }
-        }
-        if (fgets(buf, sizeof(buf), fm)) { 
-            buf[strcspn(buf, "\r\n")] = '\0'; 
-            strncpy(current_meta.last_record, buf, 63); 
-        }
-        if (fgets(buf, sizeof(buf), fm)) sscanf(buf, "%f,%f,%f,%ld", &current_meta.t_min, &current_meta.t_sum, &current_meta.t_max, &current_meta.sensor_count);
-        if (fgets(buf, sizeof(buf), fm)) sscanf(buf, "%f,%f,%f", &current_meta.rh_min, &current_meta.rh_sum, &current_meta.rh_max);
-        if (fgets(buf, sizeof(buf), fm)) sscanf(buf, "%f,%f,%f", &current_meta.p_min, &current_meta.p_sum, &current_meta.p_max);
-        if (fgets(buf, sizeof(buf), fm)) sscanf(buf, "%f,%f,%f", &current_meta.v_min, &current_meta.v_sum, &current_meta.v_max);
-        
+        fflush(fm);
+        fsync(fileno(fm));
         fclose(fm);
     }
 }
@@ -191,6 +154,8 @@ static void get_timestamp_filename(char *filename_out, size_t max_len) {
 }
 
 esp_err_t init_sd_card(void) {
+    if (sd_card != NULL) return ESP_OK;
+
     esp_vfs_fat_sdmmc_mount_config_t mount_config = {
         .format_if_mount_failed = false, 
         .max_files = 5, 
@@ -198,17 +163,24 @@ esp_err_t init_sd_card(void) {
     };
     
     sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-    spi_bus_config_t bus_cfg = {
-        .mosi_io_num = PIN_NUM_MOSI, .miso_io_num = PIN_NUM_MISO,
-        .sclk_io_num = PIN_NUM_CLK, .quadwp_io_num = -1, .quadhd_io_num = -1,
-        .max_transfer_sz = 4000,
-    };
-    
-    if (spi_bus_initialize(host.slot, &bus_cfg, SPI_DMA_CH_AUTO) != ESP_OK) return ESP_FAIL;
+
+    if (!spi_bus_inited) {
+        spi_bus_config_t bus_cfg = {
+            .mosi_io_num = PIN_NUM_MOSI, .miso_io_num = PIN_NUM_MISO,
+            .sclk_io_num = PIN_NUM_CLK, .quadwp_io_num = -1, .quadhd_io_num = -1,
+            .max_transfer_sz = 4000,
+        };
+        if (spi_bus_initialize(host.slot, &bus_cfg, SPI_DMA_CH_AUTO) != ESP_OK) return ESP_FAIL;
+        spi_bus_inited = true;
+    }
+
     sdspi_device_config_t slot_config = SDSPI_DEVICE_CONFIG_DEFAULT();
-    slot_config.gpio_cs = PIN_NUM_CS; slot_config.host_id = host.slot;
+    slot_config.gpio_cs = PIN_NUM_CS;
+    slot_config.host_id = host.slot;
+
     if (esp_vfs_fat_sdspi_mount(MOUNT_POINT, &host, &slot_config, &mount_config, &sd_card) != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to mount SD card. Check wiring and FAT32 format.");
+        ESP_LOGE(TAG, "Failed to mount SD card on CS GPIO %d. Check wiring & FAT32 format.", PIN_NUM_CS);
+        sd_card = NULL;
         return ESP_FAIL;
     }
     
@@ -220,7 +192,21 @@ esp_err_t init_sd_card(void) {
     return ESP_OK;
 }
 
+esp_err_t unmount_sd_card(void) {
+    if (sd_card != NULL) {
+        esp_vfs_fat_sdcard_unmount(MOUNT_POINT, sd_card);
+        sd_card = NULL;
+        ESP_LOGI(TAG, "SD Card FATFS unmounted safely.");
+    }
+    // Drive CS HIGH and hold it so the permanently-powered SD card enters SPI standby (<100 uA)
+    gpio_set_direction(PIN_NUM_CS, GPIO_MODE_OUTPUT);
+    gpio_set_level(PIN_NUM_CS, 1);
+    gpio_hold_en(PIN_NUM_CS);
+    return ESP_OK;
+}
+
 void cleanup_orphaned_metadata(void) {
+    if (sd_card == NULL) return;
     DIR *dir = opendir(META_DIR);
     if (!dir) return;
     
@@ -243,6 +229,55 @@ void cleanup_orphaned_metadata(void) {
     closedir(dir);
 }
 
+static void open_new_deployment_files(FILE **f, FILE **f_bme, char *active_bme_filename, size_t bme_len, bool write_note) {
+    if (*f != NULL) { fflush(*f); fsync(fileno(*f)); fclose(*f); *f = NULL; }
+    if (*f_bme != NULL) { fflush(*f_bme); fsync(fileno(*f_bme)); fclose(*f_bme); *f_bme = NULL; }
+
+    if (sd_card == NULL) return;
+
+    get_timestamp_filename(active_log_filename, sizeof(active_log_filename));
+
+    char base_timestamp[32] = {0};
+    sscanf(active_log_filename, "GPSDATA_%[^.]", base_timestamp);
+    snprintf(active_bme_filename, bme_len, "BMEDATA_%s.txt", base_timestamp);
+
+    char data_path[128]; snprintf(data_path, sizeof(data_path), "%s/%s", DATA_DIR, active_log_filename);
+    *f = fopen(data_path, "a");
+    if (*f != NULL) {
+        setvbuf(*f, NULL, _IOFBF, 4096);
+    }
+
+    char bme_path[128]; snprintf(bme_path, sizeof(bme_path), "%s/%s", DATA_DIR, active_bme_filename);
+    *f_bme = fopen(bme_path, "a");
+    if (*f_bme != NULL) {
+        fseek(*f_bme, 0, SEEK_END);
+        if (ftell(*f_bme) == 0) {
+            fprintf(*f_bme, "Timestamp,Temperature(C),Humidity(%%),Pressure(mbar),Voltage(V)\n");
+        }
+    }
+
+    reset_meta_stats();
+    char meta_filename[128]; snprintf(meta_filename, sizeof(meta_filename), "%s/GPSDATA_%s_meta.txt", META_DIR, base_timestamp);
+    FILE *meta_f = fopen(meta_filename, "w");
+    if (meta_f) { fprintf(meta_f, "0\nN/A\nN/A\n"); fclose(meta_f); }
+
+    if (write_note) {
+        char note_filename[128]; snprintf(note_filename, sizeof(note_filename), "%s/GPSDATA_%s_note.txt", META_DIR, base_timestamp);
+        FILE *note_f = fopen(note_filename, "w");
+        if (note_f) { fprintf(note_f, "%s\n", force_new_file_note); fclose(note_f); }
+        strcpy(force_new_file_note, "N/A");
+    }
+
+    xSemaphoreTake(live_data_mutex, portMAX_DELAY);
+    strncpy(live_active_file, active_log_filename, sizeof(live_active_file));
+    live_is_logging = (*f != NULL);
+    force_new_file_flag = false;
+    xSemaphoreGive(live_data_mutex);
+
+    printf("\n  [LOGGING INITIATED : %s & %s]\n\n", active_log_filename, active_bme_filename);
+    fflush(stdout);
+}
+
 void gps_log_task(void *arg) {
     gps_msg_t msg; 
     FILE *f = NULL;      
@@ -250,230 +285,141 @@ void gps_log_task(void *arg) {
     char active_bme_filename[64] = "";
     
     TickType_t last_sync_time = xTaskGetTickCount();
-    TickType_t last_meta_sync_time = xTaskGetTickCount(); 
-    TickType_t pause_start_tick = 0, resume_start_tick = 0;  
-    TickType_t actual_pause_time = 0, last_reminder_tick = 0;      
-    
-    bool logical_logging_state = false; 
-    bool last_physical_state = (gpio_get_level(LOG_SWITCH_PIN) == 0);
-    bool threshold_warned = false;
+    TickType_t last_meta_sync_time = xTaskGetTickCount();
+
+    // Automatically begin logging when system enters Active Mode
+    if (!system_going_to_sleep && sd_card != NULL) {
+        open_new_deployment_files(&f, &f_bme, active_bme_filename, sizeof(active_bme_filename), false);
+    }
 
     while (1) {
-        BaseType_t received = xQueueReceive(gps_queue, &msg, pdMS_TO_TICKS(1000));
+        // --- SAFE SHUTDOWN HANDSHAKE FOR DEEP SLEEP ---
+        if (system_going_to_sleep) {
+            if (!sd_safe_to_sleep) {
+                ESP_LOGW(TAG, "Sleep transition: flushing & closing all active SD log files...");
+                if (f != NULL) {
+                    fflush(f);
+                    fsync(fileno(f));
+                    fclose(f);
+                    f = NULL;
+                }
+                if (f_bme != NULL) {
+                    fflush(f_bme);
+                    fsync(fileno(f_bme));
+                    fclose(f_bme);
+                    f_bme = NULL;
+                }
+                save_metadata();
+                active_log_filename[0] = '\0';
+
+                xSemaphoreTake(live_data_mutex, portMAX_DELAY);
+                live_is_logging = false;
+                live_active_file[0] = '\0';
+                xSemaphoreGive(live_data_mutex);
+
+                sd_safe_to_sleep = true;
+                ESP_LOGI(TAG, "All SD files closed safely.");
+            }
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+
+        BaseType_t received = xQueueReceive(gps_queue, &msg, pdMS_TO_TICKS(250));
         TickType_t current_time = xTaskGetTickCount();
-        bool physical_switch_is_logging = (gpio_get_level(LOG_SWITCH_PIN) == 0);
 
-        if (force_new_file_flag) {
-            if (f != NULL) { fflush(f); fsync(fileno(f)); fclose(f); f = NULL; }
-            if (f_bme != NULL) { fflush(f_bme); fsync(fileno(f_bme)); fclose(f_bme); f_bme = NULL; }
-            
-            get_timestamp_filename(active_log_filename, sizeof(active_log_filename));
-            
-            char base_timestamp[32] = {0};
-            sscanf(active_log_filename, "GPSDATA_%[^.]", base_timestamp);
-            snprintf(active_bme_filename, sizeof(active_bme_filename), "BMEDATA_%s.txt", base_timestamp);
-            
-            char data_path[128]; snprintf(data_path, sizeof(data_path), "%s/%s", DATA_DIR, active_log_filename);
-            f = fopen(data_path, "a");
-            
-            char bme_path[128]; snprintf(bme_path, sizeof(bme_path), "%s/%s", DATA_DIR, active_bme_filename);
-            f_bme = fopen(bme_path, "a");
-            if (f_bme) {
-                fseek(f_bme, 0, SEEK_END);
-                if (ftell(f_bme) == 0) {
-                    fprintf(f_bme, "Timestamp,Temperature(C),Humidity(%%),Pressure(mbar),Voltage(V)\n");
-                }
-            }
-
-            char meta_filename[128]; snprintf(meta_filename, sizeof(meta_filename), "%s/GPSDATA_%s_meta.txt", META_DIR, base_timestamp);
-            FILE *meta_f = fopen(meta_filename, "w");
-            if (meta_f) { fprintf(meta_f, "0\nN/A\nN/A\n"); fclose(meta_f); }
-            
-            char note_filename[128]; snprintf(note_filename, sizeof(note_filename), "%s/GPSDATA_%s_note.txt", META_DIR, base_timestamp);
-            FILE *note_f = fopen(note_filename, "w");
-            if (note_f) { fprintf(note_f, "%s\n", force_new_file_note); fclose(note_f); }
-            
-            reset_meta_stats();
-            strcpy(force_new_file_note, "N/A"); 
-            
-            xSemaphoreTake(live_data_mutex, portMAX_DELAY);
-            strncpy(live_active_file, active_log_filename, sizeof(live_active_file));
-            force_new_file_flag = false;
-            xSemaphoreGive(live_data_mutex);
-            
-            printf("\n>>> ROTATED TO NEW DEPLOYMENT LOG: %s\n", active_log_filename);
+        if (force_new_file_flag && !system_going_to_sleep) {
+            save_metadata();
+            open_new_deployment_files(&f, &f_bme, active_bme_filename, sizeof(active_bme_filename), true);
+            last_sync_time = current_time;
+            last_meta_sync_time = current_time;
         }
 
-        if (physical_switch_is_logging && !last_physical_state) {
-            printf("\n>>> LOG SWITCH ACTIVE. Waiting 5s to validate...\n\n");
-        } else if (!physical_switch_is_logging && last_physical_state) {
-            printf("\n>>> LOG SWITCH PAUSED. Waiting 5s to validate...\n\n");
-            threshold_warned = false; 
-        }
-        last_physical_state = physical_switch_is_logging;
-
-        if (!physical_switch_is_logging) {
-            resume_start_tick = 0; 
-            if (logical_logging_state) {
-                if (pause_start_tick == 0) pause_start_tick = current_time;
-                
-                if ((current_time - pause_start_tick) >= pdMS_TO_TICKS(5000)) {
-                    logical_logging_state = false;
-                    actual_pause_time = current_time; 
-                    last_reminder_tick = current_time; 
-                    
-                    if (f != NULL) { fflush(f); fsync(fileno(f)); fclose(f); f = NULL; save_metadata(); }
-                    if (f_bme != NULL) { fflush(f_bme); fsync(fileno(f_bme)); fclose(f_bme); f_bme = NULL; }
-                }
-            } else {
-                uint32_t elapsed_pause_sec = (current_time - actual_pause_time) * portTICK_PERIOD_MS / 1000;
-                
-                if (actual_pause_time > 0 && elapsed_pause_sec >= 60 && !threshold_warned) {
-                    char next_file[64]; get_timestamp_filename(next_file, sizeof(next_file));
-                    printf("\n*** PAUSE THRESHOLD EXCEEDED (%lu seconds). Resuming logging will create NEW FILE: %s ***\n\n", 
-                           (unsigned long)elapsed_pause_sec, next_file);
-                    threshold_warned = true;
-                }
-                if ((current_time - last_reminder_tick) >= pdMS_TO_TICKS(30000)) {
-                    printf("--- REMINDER: Logging PAUSED for %lu seconds. Flip switch to resume. ---\n", 
-                           (unsigned long)elapsed_pause_sec);
-                    last_reminder_tick = current_time;
-                }
-            }
-        } else {
-            pause_start_tick = 0; 
-            if (!logical_logging_state) {
-                if (resume_start_tick == 0) resume_start_tick = current_time;
-                
-                if ((current_time - resume_start_tick) >= pdMS_TO_TICKS(5000)) {
-                    logical_logging_state = true;
-                    
-                    if (actual_pause_time > 0 && (current_time - actual_pause_time) > pdMS_TO_TICKS(60000)) {
-                        get_timestamp_filename(active_log_filename, sizeof(active_log_filename));
-                    } else if (strlen(active_log_filename) == 0) {
-                        get_timestamp_filename(active_log_filename, sizeof(active_log_filename));
-                    }
-                    
-                    char base_timestamp[32] = {0};
-                    sscanf(active_log_filename, "GPSDATA_%[^.]", base_timestamp);
-                    snprintf(active_bme_filename, sizeof(active_bme_filename), "BMEDATA_%s.txt", base_timestamp);
-
-                    if (sd_card != NULL) {
-                        char data_path[128]; snprintf(data_path, sizeof(data_path), "%s/%s", DATA_DIR, active_log_filename);
-                        f = fopen(data_path, "a"); 
-                        
-                        char bme_path[128]; snprintf(bme_path, sizeof(bme_path), "%s/%s", DATA_DIR, active_bme_filename);
-                        f_bme = fopen(bme_path, "a"); 
-                        
-                        if (f != NULL) { 
-                            setvbuf(f, NULL, _IOFBF, 4096); 
-                            load_metadata(); 
-                            last_sync_time = current_time; 
-                            last_meta_sync_time = current_time; 
-                            printf("\n  [LOGGING INITIATED : %s & %s]\n\n", active_log_filename, active_bme_filename);
-                            fflush(stdout); 
-                        }
-                        
-                        if (f_bme != NULL) {
-                            fseek(f_bme, 0, SEEK_END);
-                            if (ftell(f_bme) == 0) {
-                                fprintf(f_bme, "Timestamp,Temperature(C),Humidity(%%),Pressure(mbar),Voltage(V)\n");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if (received == pdTRUE) {
-            if (logical_logging_state) { printf("%s  [LOGGING]\n", msg.payload); } 
-            else { printf("%s  [PAUSED]\n", msg.payload); }
+        if (received == pdTRUE && !system_going_to_sleep) {
+            printf("%s  [LOGGING]\n", msg.payload);
             fflush(stdout);
             
             xSemaphoreTake(live_data_mutex, portMAX_DELAY);
             memcpy(&live_gps_data, &msg, sizeof(gps_msg_t));
-            live_is_logging = logical_logging_state;
+            live_is_logging = (f != NULL);
             strncpy(live_active_file, active_log_filename, sizeof(live_active_file));
             xSemaphoreGive(live_data_mutex);
             
-            if (logical_logging_state) {
-                if (f != NULL) {
-                    fprintf(f, "%s\n", msg.payload);
-                    current_meta.lines++;
-                    extract_metadata_record(&msg, current_meta.last_record);
-                    if (current_meta.lines == 1) { extract_metadata_record(&msg, current_meta.first_record); }
-                    if (!current_meta.first_valid_found && msg.fix_type > 1) {
-                        extract_metadata_record(&msg, current_meta.first_record);
-                        current_meta.first_valid_found = true;
-                        save_metadata(); 
-                    }
+            if (f != NULL) {
+                fprintf(f, "%s\n", msg.payload);
+                current_meta.lines++;
+                extract_metadata_record(&msg, current_meta.last_record);
+                if (current_meta.lines == 1) { extract_metadata_record(&msg, current_meta.first_record); }
+                if (!current_meta.first_valid_found && msg.fix_type > 1) {
+                    extract_metadata_record(&msg, current_meta.first_record);
+                    current_meta.first_valid_found = true;
+                    save_metadata(); 
+                }
+            }
+            
+            if (f_bme != NULL) {
+                float temp = 0, rh = 0, press = 0, volt = 0;
+                if (sensor_data_mutex) {
+                    xSemaphoreTake(sensor_data_mutex, portMAX_DELAY);
+                    temp = current_sensor_data.temperature;
+                    rh = current_sensor_data.humidity;
+                    press = current_sensor_data.pressure;
+                    volt = current_sensor_data.voltage; // Calibrated Voltage in V (Vin = m*rawADC + b)
+                    xSemaphoreGive(sensor_data_mutex);
                 }
                 
-                if (f_bme != NULL) {
-                    float temp = 0, rh = 0, press = 0, volt = 0;
-                    if (sensor_data_mutex) {
-                        xSemaphoreTake(sensor_data_mutex, portMAX_DELAY);
-                        temp = current_sensor_data.temperature;
-                        rh = current_sensor_data.humidity;
-                        press = current_sensor_data.pressure;
-                        volt = current_sensor_data.voltage;
-                        xSemaphoreGive(sensor_data_mutex);
-                    }
-                    
-                    // Update Stats
-                    if (temp < current_meta.t_min) current_meta.t_min = temp;
-                    if (temp > current_meta.t_max) current_meta.t_max = temp;
-                    current_meta.t_sum += temp;
-                    
-                    if (rh < current_meta.rh_min) current_meta.rh_min = rh;
-                    if (rh > current_meta.rh_max) current_meta.rh_max = rh;
-                    current_meta.rh_sum += rh;
-                    
-                    if (press < current_meta.p_min) current_meta.p_min = press;
-                    if (press > current_meta.p_max) current_meta.p_max = press;
-                    current_meta.p_sum += press;
-                    
-                    if (volt < current_meta.v_min) current_meta.v_min = volt;
-                    if (volt > current_meta.v_max) current_meta.v_max = volt;
-                    current_meta.v_sum += volt;
-                    
-                    current_meta.sensor_count++;
-                    
-                    // Always log continuous internal time, ignoring GPS dropouts
-                    time_t now;
-                    struct tm timeinfo;
-                    time(&now);
-                    localtime_r(&now, &timeinfo);
-
-                    int rtc_year  = timeinfo.tm_year % 100; 
-                    int rtc_month = timeinfo.tm_mon + 1;
-                    int rtc_day   = timeinfo.tm_mday;
-                    int rtc_hour  = timeinfo.tm_hour;
-                    int rtc_min   = timeinfo.tm_min;
-                    int rtc_sec   = timeinfo.tm_sec;
-                    
-                    fprintf(f_bme, "%02d/%02d/%02d %02d:%02d:%02d,%.2f,%.2f,%.2f,%.2f\n", 
-                        rtc_month, rtc_day, rtc_year, rtc_hour, rtc_min, rtc_sec, temp, rh, press, volt);
-                }
-
-                if ((current_time - last_sync_time) > pdMS_TO_TICKS(30000)) {
-                    if (f) { fflush(f); fsync(fileno(f)); }
-                    if (f_bme) { fflush(f_bme); fsync(fileno(f_bme)); }
-                    last_sync_time = current_time;
-                    
-                    char total_str[32] = "N/A"; char used_str[32]  = "N/A"; char free_str[32]  = "N/A";
-                    get_sd_capacity_strings(total_str, used_str, free_str, sizeof(total_str));
-                    printf("\n====================================================\n");
-                    printf("[LOGGING BUFFER SYNCED : %s]\n", active_log_filename);
-                    printf("Total: %s | Used: %s | Free: %s\n", total_str, used_str, free_str);
-                    printf("====================================================\n\n");
-                    fflush(stdout); 
-                }
+                // Update Metadata Min / Sum / Max
+                if (temp < current_meta.t_min) current_meta.t_min = temp;
+                if (temp > current_meta.t_max) current_meta.t_max = temp;
+                current_meta.t_sum += temp;
                 
-                if ((current_time - last_meta_sync_time) > pdMS_TO_TICKS(30000)) {
-                    save_metadata();
-                    last_meta_sync_time = current_time;
-                }
+                if (rh < current_meta.rh_min) current_meta.rh_min = rh;
+                if (rh > current_meta.rh_max) current_meta.rh_max = rh;
+                current_meta.rh_sum += rh;
+                
+                if (press < current_meta.p_min) current_meta.p_min = press;
+                if (press > current_meta.p_max) current_meta.p_max = press;
+                current_meta.p_sum += press;
+                
+                if (volt < current_meta.v_min) current_meta.v_min = volt;
+                if (volt > current_meta.v_max) current_meta.v_max = volt;
+                current_meta.v_sum += volt;
+                
+                current_meta.sensor_count++;
+                
+                // Always log continuous internal RTC time regardless of GPS fix dropouts
+                time_t now;
+                struct tm timeinfo;
+                time(&now);
+                localtime_r(&now, &timeinfo);
+
+                int rtc_year  = timeinfo.tm_year % 100; 
+                int rtc_month = timeinfo.tm_mon + 1;
+                int rtc_day   = timeinfo.tm_mday;
+                int rtc_hour  = timeinfo.tm_hour;
+                int rtc_min   = timeinfo.tm_min;
+                int rtc_sec   = timeinfo.tm_sec;
+                
+                fprintf(f_bme, "%02d/%02d/%02d %02d:%02d:%02d,%.2f,%.2f,%.2f,%.2f\n", 
+                    rtc_month, rtc_day, rtc_year, rtc_hour, rtc_min, rtc_sec, temp, rh, press, volt);
+            }
+
+            if ((current_time - last_sync_time) > pdMS_TO_TICKS(30000)) {
+                if (f) { fflush(f); fsync(fileno(f)); }
+                if (f_bme) { fflush(f_bme); fsync(fileno(f_bme)); }
+                last_sync_time = current_time;
+                
+                char total_str[32] = "N/A"; char used_str[32]  = "N/A"; char free_str[32]  = "N/A";
+                get_sd_capacity_strings(total_str, used_str, free_str, sizeof(total_str));
+                printf("\n====================================================\n");
+                printf("[LOGGING BUFFER SYNCED : %s]\n", active_log_filename);
+                printf("Total: %s | Used: %s | Free: %s\n", total_str, used_str, free_str);
+                printf("====================================================\n\n");
+                fflush(stdout); 
+            }
+            
+            if ((current_time - last_meta_sync_time) > pdMS_TO_TICKS(30000)) {
+                save_metadata();
+                last_meta_sync_time = current_time;
             }
         }
     }
@@ -484,7 +430,7 @@ void gps_tail_task(void *arg) {
     char temp_buf[MAX_LINE_LEN];
     while (1) {
         vTaskDelay(pdMS_TO_TICKS(60000)); 
-        if (sd_card == NULL || strlen(active_log_filename) == 0) continue;
+        if (system_going_to_sleep || sd_card == NULL || strlen(active_log_filename) == 0) continue;
         char data_path[128]; snprintf(data_path, sizeof(data_path), "%s/%s", DATA_DIR, active_log_filename);
         FILE *f = fopen(data_path, "r");
         if (f == NULL) continue;

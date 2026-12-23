@@ -87,13 +87,59 @@
         .timeout-warning { color: var(--noaa-red); font-weight: bold; display: none; }
         
         .drift-map-container { margin-top: 25px; padding: 20px; background: #fff; border-top: 5px solid var(--noaa-dark-blue); border-radius: 5px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); }
+
+        .bottom-actions-row { margin-top: 25px; margin-bottom: 40px; display: flex; justify-content: center; align-items: center; gap: 18px; flex-wrap: wrap; text-align: center; }
+        .btn-plan-link { display: inline-block; background: var(--noaa-green); padding: 12px 24px; color: #fff; border-radius: 4px; text-decoration: none; font-weight: bold; font-size: 1.05em; box-shadow: 0 4px 6px rgba(0,0,0,0.15); transition: background 0.2s; margin: 0; }
+        .btn-plan-link:hover { background: #218838; text-decoration: none; color: #fff; }
+
+        /* Greyed & Red Tone 2-Second Long-Press Sleep Mode Button */
+        .btn-sleep-hold {
+            position: relative;
+            overflow: hidden;
+            background: #7c5b5e;
+            color: #f4eaeb;
+            border: 1px solid #994f55;
+            padding: 12px 22px;
+            border-radius: 4px;
+            font-size: 1.05em;
+            font-weight: bold;
+            cursor: pointer;
+            box-shadow: 0 3px 5px rgba(0,0,0,0.12);
+            user-select: none;
+            -webkit-user-select: none;
+            -webkit-touch-callout: none;
+            touch-action: manipulation;
+            transition: background 0.2s, border-color 0.2s;
+        }
+        .btn-sleep-hold:hover { background: #885459; border-color: #b3464f; }
+        .btn-sleep-hold .hold-fill {
+            position: absolute;
+            top: 0; left: 0; bottom: 0;
+            width: 0%;
+            background: rgba(185, 43, 54, 0.65);
+            pointer-events: none;
+            z-index: 1;
+        }
+        .btn-sleep-hold.holding .hold-fill {
+            width: 100%;
+            transition: width 2s linear;
+        }
+        .btn-sleep-hold .hold-label {
+            position: relative;
+            z-index: 2;
+        }
+
+        .keyword-input { width: 100%; padding: 10px 12px; font-size: 1.05em; border: 2px solid #ccc; border-radius: 4px; box-sizing: border-box; margin-bottom: 8px; font-family: monospace; text-align: center; }
+        .keyword-input:focus { outline: none; border-color: #a94442; }
+        .btn-sleep-confirm { background: #a94442; color: white; padding: 10px 18px; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; transition: opacity 0.2s; }
+        .btn-sleep-confirm:disabled { opacity: 0.45; cursor: not-allowed; }
     </style>
 </head>
 <body>
     <h2>NOAA/AOML Dropsonde Dashboard</h2>
 
     <div id="statusBanner" class="status-banner bg-paused">
-        STATUS: PAUSED - Waiting for hardware switch...
+        STATUS: INITIALIZING - Connecting to telemetry...
     </div>
 
     <div class="deploy-container">
@@ -146,6 +192,36 @@
         <p style="font-size: 0.8em; color: #666; margin-top: 0; margin-bottom: 15px;" id="driftMapSubtitle">Select a data file to view trajectory...</p>
         <div style="width: 100%; height: 200px; background: #f8f9fa; border: 1px solid #ddd; border-radius: 4px; display: flex; justify-content: center; align-items: center;">
             <canvas id="driftCanvas" width="800" height="200" style="max-width: 100%; height: 100%; object-fit: contain;"></canvas>
+        </div>
+    </div>
+
+    <!-- Sleep Keyword Confirmation Modal (appears after 2-second button hold) -->
+    <div id="sleepPromptModal" class="modal-overlay">
+        <div class="modal-box" style="border-top: 6px solid #994f55;">
+            <h3 style="color: #8c3a40;">Confirm Sleep Mode</h3>
+            <p style="font-size: 0.92em; color: #444; line-height: 1.45; margin-bottom: 12px;">
+                This action safely flushes and closes all SD logging files, powers down the GPS &amp; BME280 modules, and disables Wi-Fi.<br><br>
+                Type <b>sleep</b> below to confirm:
+            </p>
+            <input type="text" id="sleepKeywordInput" class="keyword-input" placeholder="Type 'sleep' to confirm" autocomplete="off" spellcheck="false">
+            <div id="sleepErrorMsg" style="color: var(--noaa-red); font-size: 0.85em; font-weight: bold; min-height: 18px; margin-bottom: 10px; text-align: center;"></div>
+            <div class="modal-buttons">
+                <button class="btn-cancel" onclick="closeSleepPromptModal()">Cancel</button>
+                <button id="btnConfirmSleep" class="btn-sleep-confirm" onclick="submitSleepMode()" disabled>Enter Sleep Mode</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Active Sleep Shutdown Status Modal -->
+    <div id="sleepActiveModal" class="modal-overlay" style="z-index: 2000; background: rgba(0, 20, 50, 0.85);">
+        <div class="modal-box" style="border-top: 6px solid var(--noaa-red); text-align: center;">
+            <h3 style="color: var(--noaa-red); border-bottom-color: #f5c6cb;">Entering Deep Sleep Mode</h3>
+            <p style="font-size: 1.02em; color: #222; line-height: 1.5; margin: 15px 0;">
+                <b>Closing all logging files safely, unmounting SD card, and powering down GPS &amp; sensors...</b>
+            </p>
+            <p style="font-size: 0.85em; color: #666; margin-bottom: 0;">
+                Wi-Fi Access Point is shutting down. Hold a magnet on the IO2 Reed Switch for at least 2 seconds to wake the device.
+            </p>
         </div>
     </div>
 
@@ -554,12 +630,19 @@
                 document.getElementById('valS_Volt').innerText = d.volt; 
                 
                 let banner = document.getElementById('statusBanner');
-                if(d.logging) {
-                    banner.className = 'status-banner bg-logging';
-                    banner.innerText = 'STATUS: LOGGING - Recording to ' + d.active_file;
-                } else {
+                if (d.sleeping) {
+                    closeSleepPromptModal();
+                    document.getElementById('sleepActiveModal').style.display = 'flex';
                     banner.className = 'status-banner bg-paused';
-                    banner.innerText = 'STATUS: PAUSED - Storage Halted';
+                    banner.innerText = 'STATUS: ENTERING SLEEP MODE - Closing files & powering down GPS...';
+                } else {
+                    if (d.logging) {
+                        banner.className = 'status-banner bg-logging';
+                        banner.innerText = 'STATUS: LOGGING - Recording to ' + d.active_file;
+                    } else {
+                        banner.className = 'status-banner bg-paused';
+                        banner.innerText = 'STATUS: STANDBY - Initializing Storage...';
+                    }
                 }
                 
                 if (activeFile !== d.active_file) {
@@ -582,16 +665,111 @@
 
     <div style="margin-top: 25px; padding: 20px; background: #fff; border-top: 5px solid var(--noaa-dark-blue); border-radius: 5px; box-shadow: 0 4px 8px rgba(0,0,0,0.1); text-align: center;">
         <h3 style="color: var(--noaa-dark-blue); margin-top: 0; margin-bottom: 15px;">Map Targets</h3>
-        <div style="display: flex; justify-content: center; gap: 15px;">
-            <a href="/map_asset?file=targets.csv" download="targets.csv" style="background: var(--noaa-light-blue); padding: 10px 18px; color: #fff; border-radius: 4px; text-decoration: none; font-weight: bold; transition: background 0.2s;">Download</a>
+        <div style="display: flex; justify-content: center; align-items: center; gap: 15px; flex-wrap: wrap;">
+            <a href="/map_asset?file=targets.csv" download="targets.csv" style="background: var(--noaa-light-blue); padding: 10px 18px; color: #fff; border-radius: 4px; text-decoration: none; font-weight: bold; transition: background 0.2s; margin: 0;">Download</a>
             <input type="file" id="targetFileInput" accept=".csv" style="display: none;" onchange="uploadTargetsFile()">
-            <button onclick="document.getElementById('targetFileInput').click()" style="background: var(--noaa-dark-blue); padding: 10px 18px; color: #fff; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; transition: background 0.2s;">Upload</button>
+            <button onclick="document.getElementById('targetFileInput').click()" style="background: var(--noaa-dark-blue); padding: 10px 18px; color: #fff; border: none; border-radius: 4px; cursor: pointer; font-weight: bold; font-size: 1em; transition: background 0.2s;">Upload</button>
+            <a href="/map_asset?file=calibrate.html" target="_blank" style="background: #5a6268; padding: 10px 18px; color: #fff; border-radius: 4px; text-decoration: none; font-weight: bold; transition: background 0.2s; margin: 0;">Vin Calibration</a>
         </div>
     </div>
 
-    <div style="margin-top: 25px; margin-bottom: 40px; text-align: center;">
-        <a href="/map_asset?file=plan.html" target="_blank" style="display: inline-block; background: var(--noaa-green); padding: 12px 24px; color: #fff; border-radius: 4px; text-decoration: none; font-weight: bold; font-size: 1.1em; box-shadow: 0 4px 6px rgba(0,0,0,0.15); transition: background 0.2s;">Dropsonde Plan and Instructions</a>
+    <div class="bottom-actions-row">
+        <a href="/map_asset?file=plan.html" target="_blank" class="btn-plan-link">Dropsonde Plan and Instructions</a>
+        <button id="sleepHoldBtn" type="button" class="btn-sleep-hold" title="Press and hold for 2 seconds to enter Sleep Mode">
+            <span class="hold-fill" id="sleepHoldFill"></span>
+            <span class="hold-label" id="sleepHoldLabel">Sleep Mode (Hold 2s)</span>
+        </button>
     </div>
+
+    <script>
+        (function() {
+            const holdBtn = document.getElementById('sleepHoldBtn');
+            const holdLabel = document.getElementById('sleepHoldLabel');
+            const kwInput = document.getElementById('sleepKeywordInput');
+            const confirmBtn = document.getElementById('btnConfirmSleep');
+            const errMsg = document.getElementById('sleepErrorMsg');
+            let holdTimer = null;
+
+            function startSleepHold(e) {
+                if (e.type === 'pointerdown' && e.button !== 0) return;
+                if (holdTimer !== null) return;
+                holdBtn.classList.add('holding');
+                holdLabel.innerText = 'Keep Holding...';
+                holdTimer = setTimeout(() => {
+                    holdTimer = null;
+                    holdBtn.classList.remove('holding');
+                    holdLabel.innerText = 'Sleep Mode (Hold 2s)';
+                    openSleepPromptModal();
+                }, 2000);
+            }
+
+            function cancelSleepHold() {
+                if (holdTimer !== null) {
+                    clearTimeout(holdTimer);
+                    holdTimer = null;
+                }
+                holdBtn.classList.remove('holding');
+                holdLabel.innerText = 'Sleep Mode (Hold 2s)';
+            }
+
+            holdBtn.addEventListener('pointerdown', startSleepHold);
+            holdBtn.addEventListener('pointerup', cancelSleepHold);
+            holdBtn.addEventListener('pointerleave', cancelSleepHold);
+            holdBtn.addEventListener('pointercancel', cancelSleepHold);
+            holdBtn.addEventListener('contextmenu', function(e) { e.preventDefault(); });
+
+            window.openSleepPromptModal = function() {
+                kwInput.value = '';
+                errMsg.innerText = '';
+                confirmBtn.disabled = true;
+                document.getElementById('sleepPromptModal').style.display = 'flex';
+                setTimeout(() => kwInput.focus(), 50);
+            };
+
+            window.closeSleepPromptModal = function() {
+                document.getElementById('sleepPromptModal').style.display = 'none';
+            };
+
+            kwInput.addEventListener('input', function() {
+                confirmBtn.disabled = (this.value.trim().toLowerCase() !== 'sleep');
+                errMsg.innerText = '';
+            });
+
+            kwInput.addEventListener('keydown', function(e) {
+                if (e.key === 'Enter' && this.value.trim().toLowerCase() === 'sleep') {
+                    submitSleepMode();
+                } else if (e.key === 'Escape') {
+                    closeSleepPromptModal();
+                }
+            });
+
+            window.submitSleepMode = function() {
+                const kw = kwInput.value.trim();
+                if (kw.toLowerCase() !== 'sleep') {
+                    errMsg.innerText = 'Please type "sleep" to confirm.';
+                    return;
+                }
+                confirmBtn.disabled = true;
+                fetch('/api/sleep?keyword=' + encodeURIComponent(kw), { method: 'POST' })
+                .then(response => {
+                    if (response.ok) {
+                        closeSleepPromptModal();
+                        document.getElementById('sleepActiveModal').style.display = 'flex';
+                        let banner = document.getElementById('statusBanner');
+                        banner.className = 'status-banner bg-paused';
+                        banner.innerText = 'STATUS: ENTERING SLEEP MODE - Closing files & powering down GPS...';
+                    } else {
+                        errMsg.innerText = 'Command rejected. Type "sleep".';
+                        confirmBtn.disabled = false;
+                    }
+                })
+                .catch(e => {
+                    closeSleepPromptModal();
+                    document.getElementById('sleepActiveModal').style.display = 'flex';
+                });
+            };
+        })();
+    </script>
 
 </body>
 </html>
