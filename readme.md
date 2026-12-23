@@ -117,7 +117,8 @@ Included in the `Extras` directory are tools for testing and visualization:
 <img width="959" height="334" alt="new-deployment-notes" src="https://github.com/user-attachments/assets/6b441f4d-f643-4b3b-ab17-5c1759081c30" />
 
 ### Bathymetry map w/ stations and GPS data
-<img width="956" height="413" alt="map-viewer" src="https://github.com/user-attachments/assets/d4f72be9-4701-4701-a8dd-d8b2d0d00697" />
+<img width="956" height="413" alt="map-viewer" src="https://github.com/user-attachments/assets/f00dbf34-67cf-4a9d-a959-7c75d3cb979a" />
+
 
 ### Surface velocity estimates
 <img width="580" height="209" alt="gps-markers-drift-speed" src="https://github.com/user-attachments/assets/9c6d87e2-1ec0-4c50-9740-ed4dd44994b5" />
