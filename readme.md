@@ -50,8 +50,7 @@ idf.py build flash monitor
 ### Flashing via UART (`GPIO 20` / `GPIO 21`)
 If flashing with a **3.3 V** USB-to-UART adapter instead of USB-C:
 1. Connect Adapter `TX → RX (GPIO 20)`, `RX → TX (GPIO 21)`, and `GND → GND`.
-2. **Strapping Pin Note:** Because `GPIO 8` has a `100 kΩ` pull-down for the `IRLD024` gate, temporarily pull `GPIO 8` `HIGH` (e.g., `10 kΩ` to `3.3 V`) during reset so the ESP32-C3 can enter UART Download Boot mode.
-3. Hold `BOOT` (`GPIO 9` LOW), tap `RST`, release `BOOT`, and run:
+2. Hold `BOOT` (`GPIO 9` LOW), tap `RST`, release `BOOT`, and run:
    ```bash
    idf.py -p COMx -b 460800 flash
    ```
@@ -124,4 +123,5 @@ Included in the `Extras` directory are tools for testing and visualization:
 <img width="580" height="209" alt="gps-markers-drift-speed" src="https://github.com/user-attachments/assets/9c6d87e2-1ec0-4c50-9740-ed4dd44994b5" />
 
 ### Hardware
-<img width="1195" height="896" alt="dropsonde_system" src="https://github.com/user-attachments/assets/89ad80ec-9f72-4ac8-b827-a001164237ba" />
+<img width="2336" height="1752" alt="Dropsonde_prototype_labeled" src="https://github.com/user-attachments/assets/db823190-81fb-42ae-a74a-b4e245dd166b" />
+
